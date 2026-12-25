@@ -8,6 +8,7 @@ extension AppDelegate {
         if panel.isOpen { return panel.close() }
         guard !panel.justClosed, let button = statusItem?.button else { return }
         keyboard.startMediaKeys()
+        windows.update()
         panel.open(cards(), below: button)
     }
 

@@ -63,6 +63,7 @@ final class WindowShortcuts {
     private lazy var groups = WindowGroups(snapper: snapper)
     private lazy var dragSnapper = DragSnapper(snapper: snapper) { [weak self] in self?.groups.checkSoon() }
     private var registered: [UInt32] = []
+    private var runningApps: NSKeyValueObservation?
 
     init(hotKeys: HotKeys, requestPermission: @escaping () -> Void) {
         self.hotKeys = hotKeys
@@ -75,17 +76,15 @@ final class WindowShortcuts {
 
     func start() {
         // Rectangle uses the same keys, so only one of the two may be active.
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard app?.bundleIdentifier == Self.rectangleID else { return }
-                MainActor.assumeIsolated { self?.update() }
-            }
+        // macOS doesn't announce menu bar apps opening and closing, but its list of running apps does change.
+        runningApps = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
+            Task { @MainActor in self?.update() }
         }
         update()
     }
 
-    private func update() {
+    /// Takes over snapping when Rectangle isn't running, and steps aside when it is.
+    func update() {
         let isActive = rectangle == nil
         dragSnapper.isEnabled = isActive
         groups.isRunning = isActive
