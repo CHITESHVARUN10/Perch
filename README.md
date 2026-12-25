@@ -35,3 +35,7 @@ Clipboard history stays on your Mac, in `~/Library/Application Support/Perch`. I
 Perch uses private macOS functions for DDC, HiDPI modes and bringing windows forward. They can change in any macOS update, and rule out the Mac App Store.
 
 Exchange rates by [ExchangeRate-API](https://www.exchangerate-api.com).
+
+## License
+
+[MIT](LICENSE)
