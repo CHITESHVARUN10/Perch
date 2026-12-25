@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let keeper = ModeKeeper()
     let levels = MonitorLevels()
     lazy var mixer = SoundMixer(levels: levels) { [weak self] in self?.monitor(for: $0) }
-    let popup = LevelPopup()
+    lazy var popup = LevelPopup()
     let panel = ControlPanel()
     /// Moves the open panel's volume sliders to where the speakers are now.
     var updatePanelVolume: () -> Void = {}
@@ -23,7 +23,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        item.button?.window?.colorSpace = .sRGB  // each color format costs macOS 1.6 MB of tables
         statusItem = item
+        panel.onClose = { [weak self] in
+            self?.updatePanelVolume = {}
+            Memory.giveBackSoon()
+        }
         keeper.start()
         keyboard.startFunctionKeys(hotKeys)
         windows.start()
@@ -32,12 +37,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Ask early so sliders are ready the first time the panel opens.
         Task {
             for display in Display.online() {
-                for setting in [MonitorControl.Setting.brightness, .contrast, .volume] {
+                for setting in [MonitorControl.Setting.brightness, .contrast, .volume, .sharpness, .pictureMode] {
                     await levels.refresh(setting, of: display)
                 }
+                _ = await levels.refreshWarmth(of: display)
             }
+            Memory.giveBackSoon()
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) { launcher.clipboard.saveNow() }
 
     private func screen(of display: Display) -> NSScreen? {
         NSScreen.screens.first {
@@ -172,6 +181,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = (error as? DisplayError)?.description ?? error.localizedDescription
         NSApp.activate()
         alert.runModal()
+    }
+}
+
+@MainActor
+enum Memory {
+    private static var task: Task<Void, Never>?
+
+    /// Windows leave a lot of freed memory behind that macOS would otherwise count as Perch's.
+    static func giveBackSoon() {
+        task?.cancel()
+        task = Task {
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { malloc_zone_pressure_relief(nil, 0) }
+        }
     }
 }
 

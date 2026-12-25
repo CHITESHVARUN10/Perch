@@ -4,7 +4,7 @@
 
 A small, native macOS menu bar app for your display, sound, windows and clipboard. Written in Swift, with no dependencies.
 
-- **Display:** brightness and contrast over DDC, resolution, HiDPI and refresh rate.
+- **Display:** brightness, contrast, sharpness, color warmth and picture mode over DDC, resolution, HiDPI and refresh rate.
 - **Sound:** one volume for every speaker in a Multi-Output Device, or each on its own. Works with volume keys and knobs.
 - **Windows:** snapping with ⌃⌥ shortcuts or by dragging to an edge. Snapped windows come forward together.
 - **Launcher (⌥ Space):** apps, files, web searches, sums, units and currencies.

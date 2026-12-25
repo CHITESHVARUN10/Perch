@@ -9,10 +9,10 @@ final class SliderRow: NSView {
     private let format: (Double) -> String
 
     init(title: String, symbol: String, range: ClosedRange<Double> = 0...1, value: Double, stops: Int = 0,
-         format: @escaping (Double) -> String, onChange: @escaping (_ value: Double, _ isFinal: Bool) -> Void) {
+         isWarmth: Bool = false, format: @escaping (Double) -> String, onChange: @escaping (_ value: Double, _ isFinal: Bool) -> Void) {
         self.range = range
         self.format = format
-        slider = PillSlider(symbol: symbol, stops: stops)
+        slider = PillSlider(symbol: symbol, stops: stops, isWarmth: isWarmth)
         super.init(frame: .zero)
 
         let titleLabel = NSTextField(labelWithString: title)
@@ -63,14 +63,17 @@ final class SliderRow: NSView {
 @MainActor
 final class PillSlider: NSView {
     var onChange: (_ fraction: Double, _ isFinal: Bool) -> Void = { _, _ in }
-    var fraction = 0.0 { didSet { needsDisplay = true } }
+    var fraction = 0.0 { didSet { if fraction != oldValue { needsDisplay = true } } }
     private(set) var isDragging = false
     private let icon: NSImage?
     /// How many positions it snaps to, or 0 for any.
     private let stops: Int
+    /// Runs from blue to orange, with a neutral middle that's easy to hit.
+    private let isWarmth: Bool
 
-    init(symbol: String, stops: Int) {
+    init(symbol: String, stops: Int, isWarmth: Bool) {
         self.stops = stops
+        self.isWarmth = isWarmth
         let style = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
             .applying(.init(paletteColors: [NSColor(white: 0.25, alpha: 1)]))
         icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(style)
@@ -86,7 +89,10 @@ final class PillSlider: NSView {
         let track = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
         NSColor.labelColor.withAlphaComponent(0.14).setFill()
         track.fill()
-        if stops > 1 {
+        if isWarmth {
+            NSGradient(colors: [NSColor.systemBlue, .white, .systemOrange].map { $0.withAlphaComponent(0.75) })?.draw(in: track, angle: 0)
+        }
+        if stops > 1, room / Double(stops) > 20 {
             NSColor.labelColor.withAlphaComponent(0.35).setFill()
             for stop in 0..<stops {
                 let x = radius + room * Double(stop) / Double(stops - 1)
@@ -94,14 +100,21 @@ final class PillSlider: NSView {
             }
         }
         // Even at zero, the fill is a circle that holds the icon.
-        let fill = NSRect(x: 0, y: 0, width: bounds.height + room * min(max(fraction, 0), 1), height: bounds.height)
+        let position = room * min(max(fraction, 0), 1)
+        let fill = NSRect(x: isWarmth ? position : 0, y: 0, width: isWarmth ? bounds.height : bounds.height + position,
+                          height: bounds.height)
         NSColor.white.withAlphaComponent(0.95).setFill()
-        NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius).fill()
+        let shape = NSBezierPath(roundedRect: fill, xRadius: radius, yRadius: radius)
+        shape.fill()
+        if isWarmth {
+            NSColor.black.withAlphaComponent(0.25).setStroke()
+            shape.stroke()
+        }
         if let icon {
             // Wide icons shrink to stay inside the circle.
             let scale = min(1, 16 / max(icon.size.width, icon.size.height))
             let size = NSSize(width: icon.size.width * scale, height: icon.size.height * scale)
-            icon.draw(in: NSRect(x: radius - size.width / 2, y: bounds.midY - size.height / 2,
+            icon.draw(in: NSRect(x: fill.minX + radius - size.width / 2, y: bounds.midY - size.height / 2,
                                  width: size.width, height: size.height))
         }
     }
@@ -127,6 +140,7 @@ final class PillSlider: NSView {
 
     private func set(_ value: Double, isFinal: Bool) {
         var value = min(max(value, 0), 1)
+        if isWarmth, abs(value - 0.5) < 0.04 { value = 0.5 }
         if stops > 1 { value = (value * Double(stops - 1)).rounded() / Double(stops - 1) }
         guard value != fraction || isFinal else { return }
         fraction = value

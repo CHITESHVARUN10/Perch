@@ -9,7 +9,8 @@ final class LevelPopup {
     private let title = NSTextField(labelWithString: "")
     private let percent = NSTextField(labelWithString: "")
     private let track = TrackView()
-    private lazy var panel = makePanel()
+    /// Exists only while showing.
+    private var panel: NSPanel?
     private var hide: Task<Void, Never>?
 
     func show(_ name: String, symbol: String, fraction: Double, on screen: NSScreen?, below anchor: NSRect?) {
@@ -23,19 +24,24 @@ final class LevelPopup {
         // Open under Perch's icon when it's on this screen, otherwise in the corner.
         let center = anchor.flatMap { screen.frame.intersects($0) ? $0.midX : nil } ?? area.maxX
         let x = min(max(center - Self.size.width / 2, area.minX + 10), area.maxX - Self.size.width - 10)
+        let panel = panel ?? makePanel()
+        self.panel = panel
         panel.setFrameOrigin(NSPoint(x: x, y: area.maxY - Self.size.height - 10))
         panel.alphaValue = 1
         panel.orderFrontRegardless()
 
         hide?.cancel()
-        hide = Task { [panel] in
+        hide = Task {
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
             await NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.25
                 panel.animator().alphaValue = 0
             }
-            if !Task.isCancelled { panel.orderOut(nil) }
+            guard !Task.isCancelled else { return }
+            panel.orderOut(nil)
+            self.panel = nil
+            Memory.giveBackSoon()
         }
     }
 
@@ -45,6 +51,7 @@ final class LevelPopup {
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.colorSpace = .sRGB  // each color format costs macOS 1.6 MB of tables
         panel.hasShadow = true
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]

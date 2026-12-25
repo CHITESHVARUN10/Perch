@@ -147,3 +147,33 @@ private func text(_ text: String) -> Clip { Clip(.text(text), app: nil, date: Da
     silent.setMaster(0.3)
     #expect(silent.levels == [0.3, 0.3])
 }
+
+@Test func clearingCanIncludePinnedClips() {
+    var history = ClipboardHistory()
+    history.add(Clip(.text("keep"), app: nil, date: Date()))
+    history.togglePin(history.clips[0].id)
+    history.add(Clip(.text("drop"), app: nil, date: Date()))
+    history.clear()
+    #expect(history.clips.map(\.title) == ["keep"])
+    history.clear(keepingPinned: false)
+    #expect(history.clips.isEmpty)
+}
+
+@Test func codeIsToldApartFromWriting() {
+    #expect(CodeGuess.isCode("func add() {\n    return 1\n}"))
+    #expect(CodeGuess.isCode("git branch -M main\ngit push"))
+    #expect(!CodeGuess.isCode("Hello there,\nsee you tomorrow.\nThanks"))
+    #expect(!CodeGuess.isCode("let me know"))
+}
+
+@Test func clipboardTextStaysWithinItsLimit() {
+    var history = ClipboardHistory()
+    history.add(Clip(.text("pinned"), app: nil, date: Date()))
+    history.togglePin(history.clips[0].id)
+    for index in 0..<60 {
+        history.add(Clip(.text("\(index) " + String(repeating: "x", count: 90_000)), app: nil, date: Date()))
+    }
+    #expect(history.clips.count < 50 && history.clips.count > 40)
+    #expect(history.clips.first?.title.hasPrefix("59") == true)
+    #expect(history.clips.contains { $0.isPinned })
+}

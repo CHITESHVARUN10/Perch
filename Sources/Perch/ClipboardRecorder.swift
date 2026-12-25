@@ -17,6 +17,8 @@ final class ClipboardRecorder {
     private let pasteboard = NSPasteboard.general
     private var lastChange = NSPasteboard.general.changeCount
     private var timer: Timer?
+    private var saving: Task<Void, Never>?
+    private var canDeleteImages = true
     private let folder = URL.applicationSupportDirectory.appending(path: "Perch")
     private var file: URL { folder.appending(path: "clipboard.json") }
     private var images: URL { folder.appending(path: "Images") }
@@ -33,8 +35,29 @@ final class ClipboardRecorder {
     var isBlocked: Bool { [.ask, .alwaysDeny].contains(pasteboard.accessBehavior) }
 
     func start() {
-        if let data = try? Data(contentsOf: file),
-           let saved = try? JSONDecoder().decode(ClipboardHistory.self, from: data) { history = saved }
+        do {
+            history = try JSONDecoder().decode(ClipboardHistory.self, from: Data(contentsOf: file))
+        } catch CocoaError.fileReadNoSuchFile {
+        } catch {
+            // Keep what's there. Saving over it would lose it for good.
+            NSLog("Perch couldn't read the clipboard history: \(error.localizedDescription)")
+            canDeleteImages = false
+            let copy = folder.appending(path: "clipboard-unreadable.json")
+            try? FileManager.default.removeItem(at: copy)
+            try? FileManager.default.moveItem(at: file, to: copy)
+        }
+        // Nothing can be copied while the screen is off or another user is active.
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.timer?.invalidate() }
+            }
+        }
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if self?.isEnabled == true { self?.checkLater() } }
+            }
+        }
         update()
     }
 
@@ -42,14 +65,15 @@ final class ClipboardRecorder {
 
     // MARK: Changing the history
 
-    func clear() { change { $0.clear() } }
+    func clear(keepingPinned: Bool = true) { change { $0.clear(keepingPinned: keepingPinned) } }
     func remove(_ clip: Clip) { change { $0.remove(clip.id) } }
     func togglePin(_ clip: Clip) { change { $0.togglePin(clip.id) } }
 
     private func change(_ edit: (inout ClipboardHistory) -> Void) {
+        let images = history.imageFiles
         edit(&history)
-        removeUnusedImages()
-        save()
+        if !images.subtracting(history.imageFiles).isEmpty { removeUnusedImages() }
+        saveSoon()
     }
 
     // MARK: Copying
@@ -88,17 +112,28 @@ final class ClipboardRecorder {
         timer = nil
         guard isEnabled else { return }
         lastChange = pasteboard.changeCount
-        // macOS doesn't announce copies, so check a counter. This doesn't read the contents.
-        let timer = Timer(timeInterval: 0.7, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.check() }
+        checkLater()
+    }
+
+    /// macOS doesn't announce copies, so look at a counter: every second while the Mac is in use,
+    /// and rarely when nobody has touched it for a while. This doesn't read the contents.
+    private func checkLater() {
+        timer?.invalidate()
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        let wait = idle > 10 ? 4.0 : 1.0
+        let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.check()
+                self?.checkLater()
+            }
         }
-        timer.tolerance = 0.3
+        timer.tolerance = wait / 2
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
 
-    private func check() {
-        guard pasteboard.changeCount != lastChange else { return }
+    func check() {
+        guard isEnabled, pasteboard.changeCount != lastChange else { return }
         lastChange = pasteboard.changeCount
         let types = pasteboard.types ?? []
         guard !isBlocked, Self.privateTypes.isDisjoint(with: types) else { return }
@@ -118,17 +153,23 @@ final class ClipboardRecorder {
     }
 
     private func add(_ content: ClipContent, _ app: String?) {
-        if history.add(Clip(content, app: app, date: Date())) { change { _ in } }
+        change { $0.add(Clip(content, app: app, date: Date())) }
     }
 
     private func addImage(_ data: Data, isPNG: Bool, _ app: String?) {
         Task {
             // Converting a large screenshot takes a moment.
             let image = await Task.detached(priority: .utility) { () -> (png: Data, name: String, width: Int, height: Int)? in
-                guard let bitmap = NSBitmapImageRep(data: data),
-                      let png = isPNG ? data : bitmap.representation(using: .png, properties: [:]) else { return nil }
+                // Reads only the size. Unpacking the picture would take far more memory.
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                      let width = facts[kCGImagePropertyPixelWidth] as? Int,
+                      let height = facts[kCGImagePropertyPixelHeight] as? Int,
+                      let png = isPNG ? data : autoreleasepool(invoking: {
+                          NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:])
+                      }) else { return nil }
                 let name = SHA256.hash(data: png).prefix(16).map { String(format: "%02x", $0) }.joined() + ".png"
-                return (png, name, bitmap.pixelsWide, bitmap.pixelsHigh)
+                return (png, name, width, height)
             }.value
             guard let image else { return }
             do {
@@ -155,6 +196,7 @@ final class ClipboardRecorder {
     }
 
     private func removeUnusedImages() {
+        guard canDeleteImages else { return }
         let used = history.imageFiles
         for url in storedImages() where !used.contains(url.lastPathComponent) {
             try? FileManager.default.removeItem(at: url)
@@ -167,7 +209,19 @@ final class ClipboardRecorder {
                                                 attributes: [.posixPermissions: 0o700])
     }
 
-    private func save() {
+    /// Several changes in a row are written once.
+    private func saveSoon() {
+        guard saving == nil else { return }
+        saving = Task {
+            try? await Task.sleep(for: .seconds(2))
+            saveNow()
+        }
+    }
+
+    func saveNow() {
+        guard let task = saving else { return }
+        task.cancel()
+        saving = nil
         do {
             try makeFolders()
             try JSONEncoder().encode(history).write(to: file, options: .atomic)

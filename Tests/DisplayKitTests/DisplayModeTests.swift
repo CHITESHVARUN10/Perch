@@ -61,3 +61,35 @@ private func mode(_ id: Int32, _ w: Int, _ h: Int, scale: Int = 1, hz: Double = 
     for _ in 0..<20 { now = now.stepped(by: -1) }
     #expect(now == level(0))
 }
+
+@Test func monitorDescriptionsArriveInPieces() {
+    // "mswhql" from position 32, laid out as a BenQ sends it.
+    var reply: [UInt8] = [0x6E, 0x89, 0xE3, 0x00, 0x20] + Array("mswhql".utf8)
+    reply.append(reply.reduce(0x50, ^))
+    let padded = reply + [UInt8](repeating: 0, count: 38 - reply.count)
+    #expect(MonitorControl.parseDescription(padded, from: 32) == Array("mswhql".utf8))
+    #expect(MonitorControl.parseDescription(padded, from: 0) == nil)
+    // A length that points past the end must be refused, not read.
+    var tooLong = padded
+    tooLong[1] = 0xFF
+    #expect(MonitorControl.parseDescription(tooLong, from: 32) == nil)
+    #expect(MonitorControl.descriptionPacket(from: 0x120) == [0x83, 0xF3, 0x01, 0x20, 0x6E ^ 0x51 ^ 0x83 ^ 0xF3 ^ 0x01 ^ 0x20])
+}
+
+@Test func choicesComeFromTheMonitorsDescription() {
+    let choices = MonitorChoices("(prot(monitor)cmds(01 14 F3)vcp(02 10 14(04 05 08 0B) 16 DC(00 0F 12 27 28 32) DF)mswhql(1))")
+    #expect(choices.colorPresets == [4, 5, 8, 11])
+    #expect(PictureMode.available(choices.pictureModes, vendor: 0x09D1).map(\.name)
+        == ["Standard", "M-book", "User", "Care Mode", "Coding", "ePaper", "Game", "Cinema"])
+    #expect(MonitorChoices("(vcp(10 12))").pictureModes.isEmpty)
+    #expect(MonitorChoices("").colorPresets.isEmpty)
+}
+
+@Test func warmthSurvivesTheMonitorsRounding() {
+    for step in -20...20 {
+        let warmth = Double(step) / 20, colors = Warmth.colors(for: warmth)
+        #expect(abs(Warmth.value(red: (colors.red * 100).rounded() / 100, blue: (colors.blue * 100).rounded() / 100) - warmth) < 0.02)
+    }
+    #expect(Warmth.colors(for: 1).blue < 1 && Warmth.colors(for: -1).red < 1)
+    #expect(Warmth.value(preset: 0) == nil)
+}

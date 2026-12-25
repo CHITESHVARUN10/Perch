@@ -17,7 +17,8 @@ int PrivateDisplayModeCount(CGDirectDisplayID display) {
 }
 
 bool PrivateDisplayModeGet(CGDirectDisplayID display, int index, PrivateDisplayMode *mode) {
-    CGError (*call)(CGDirectDisplayID, int, void *, int) = lookUp("CGSGetDisplayModeDescriptionOfLength");
+    static CGError (*call)(CGDirectDisplayID, int, void *, int);  // kept, since there are hundreds of modes
+    if (!call) call = lookUp("CGSGetDisplayModeDescriptionOfLength");
     return call && call(display, index, mode, sizeof(*mode)) == kCGErrorSuccess;
 }
 

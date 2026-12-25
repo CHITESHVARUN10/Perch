@@ -109,7 +109,7 @@ final class WindowShortcuts {
     /// The same actions for the launcher.
     var commands: [LauncherItem] {
         Self.groups.joined().map { shortcut in
-            LauncherItem(title: shortcut.title, subtitle: "Snap window", icon: .symbol("macwindow")) { [weak self] in
+            LauncherItem(title: shortcut.title, subtitle: "Snap window", icon: .badge("macwindow", .systemPurple)) { [weak self] in
                 self?.perform(shortcut.action)
             }
         }

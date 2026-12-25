@@ -44,8 +44,14 @@ final class RatesStore {
             }
             do {
                 let url = URL(string: "https://open.er-api.com/v6/latest/USD")!
-                let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
+                let session = URLSession(configuration: .ephemeral)
+                defer { session.finishTasksAndInvalidate() }  // it would never be freed otherwise
+                let (data, _) = try await session.data(from: url)
                 let response = try JSONDecoder().decode(Response.self, from: data)
+                guard response.result == "success", response.rates["USD"] == 1,
+                      response.rates.values.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+                    throw URLError(.cannotParseResponse)
+                }
                 let new = Saved(rates: response.rates, date: Date(timeIntervalSince1970: response.time_last_update_unix),
                                 fetched: Date())
                 saved = new

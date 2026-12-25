@@ -21,20 +21,19 @@ enum FileSearch {
         }
     }()
 
+    // Both run off the main thread, since nothing ties them to it.
     static func find(_ query: String, limit: Int) async -> [File] {
         askForFolders
-        return await Task.detached(priority: .userInitiated) { search(query, limit: limit) }.value
+        return search(query, limit: limit)
     }
 
     /// Files opened in the last month, latest first.
     static func recent(limit: Int) async -> [File] {
         askForFolders
-        return await Task.detached(priority: .userInitiated) {
-            run("kMDItemLastUsedDate >= $time.now(-2592000) && kMDItemContentTypeTree != \"public.folder\"") { item, _ in
-                MDItemCopyAttribute(item, kMDItemLastUsedDate) as? Date ?? .distantPast
-            }
-            .sorted { $0.rank > $1.rank }.prefix(limit).map(file)
-        }.value
+        return run("kMDItemLastUsedDate >= $time.now(-2592000) && kMDItemContentTypeTree != \"public.folder\"") { item, _ in
+            MDItemCopyAttribute(item, kMDItemLastUsedDate) as? Date ?? .distantPast
+        }
+        .sorted { $0.rank > $1.rank }.prefix(limit).map(file)
     }
 
     private static func search(_ query: String, limit: Int) -> [File] {
@@ -64,7 +63,8 @@ enum FileSearch {
         guard MDQueryExecute(search, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return [] }
         let library = NSHomeDirectory() + "/Library/"
         return (0..<MDQueryGetResultCount(search)).compactMap { index in autoreleasepool {
-            guard let raw = MDQueryGetResultAtIndex(search, index) else { return nil }
+            // Typing another letter makes this search pointless.
+            guard !Task.isCancelled, let raw = MDQueryGetResultAtIndex(search, index) else { return nil }
             let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
             guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String, !path.hasPrefix(library),
                   !path.contains("/node_modules/"), !path.contains("/.") else { return nil }

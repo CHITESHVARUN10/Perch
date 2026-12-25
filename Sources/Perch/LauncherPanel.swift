@@ -8,6 +8,7 @@ protocol LauncherPanelDelegate: AnyObject {
     func searchWeb(_ query: String)
     func panelDidClose()
     func filterMenu() -> NSMenu?
+    func clearMenu() -> NSMenu
 }
 
 /// The launcher's window: a search bar, with results floating below it. The app behind it stays active.
@@ -16,7 +17,7 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     private static let width: CGFloat = 720
     private static let barHeight: CGFloat = 60
     private static let gap: CGFloat = 10
-    private static let maximumHeight: CGFloat = 470
+    private static let maximumHeight: CGFloat = 480
     /// Room around the glass for its shadow.
     private static let margin: CGFloat = 24
     private static let listWidth: CGFloat = 300
@@ -35,12 +36,14 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
 
     private let bar = NSGlassEffectView()
     private let barContent = FlippedView()
-    private let searchIcon = NSImageView()
+    private let searchIcon = DragHandle()
     private let chip = PageChip()
     private let field = NSTextField()
     private let completion = NSTextField(labelWithString: "")
     private let topIcon = NSImageView()
     private let filter = NSButton()
+    private let clearButton = NSButton()
+    private let homeHints = KeyHints()
 
     private let results = NSGlassEffectView()
     private let resultsContent = FlippedView()
@@ -48,6 +51,8 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     private let table = NSTableView()
     private let scroll = NSScrollView()
     private let preview = LauncherPreview()
+    private let home = LauncherHome()
+    private var isHome = false
     private let hints = KeyHints()
     private let content = FlippedView()
     private lazy var window = makeWindow()
@@ -64,6 +69,10 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         }
     }
 
+    var canClear = false {
+        didSet { clearButton.isHidden = !canClear }
+    }
+
     // MARK: Showing
 
     func open(_ page: LauncherPage) {
@@ -76,12 +85,39 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         isVisible = true
         setQuery("")
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-        if let area = screen?.visibleFrame {
-            window.setFrameOrigin(NSPoint(x: (area.midX - window.frame.width / 2).rounded(),
-                                          y: (area.maxY - area.height * 0.14 + Self.margin - window.frame.height).rounded()))
-        }
+        if let area = screen?.visibleFrame { window.setFrameOrigin(origin(in: area)) }
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(field)
+    }
+
+    // MARK: Position
+
+    private static let positionKey = "launcherPosition"
+    private var wasDragged = false
+
+    /// Where it was last dragged to, on whichever screen has the pointer.
+    private func origin(in area: NSRect) -> NSPoint {
+        let saved = UserDefaults.standard.array(forKey: Self.positionKey) as? [Double] ?? [0.5, 0.14]
+        let margin = Self.margin, size = window.frame.size
+        let x = area.minX + area.width * saved[0] - size.width / 2
+        let top = area.maxY - area.height * saved[1] + margin
+        // All of the search bar stays reachable.
+        return NSPoint(x: min(max(x, area.minX - margin), area.maxX - size.width + margin).rounded(),
+                       y: (min(max(top, area.minY + Self.barHeight + 2 * margin), area.maxY + margin) - size.height).rounded())
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        // Only when dragged, not when placed by the code above.
+        if isVisible, NSEvent.pressedMouseButtons != 0 { wasDragged = true }
+    }
+
+    private func savePosition() {
+        guard wasDragged, let area = window.screen?.visibleFrame else { return }
+        wasDragged = false
+        var x = (window.frame.midX - area.minX) / area.width
+        if abs(x - 0.5) * area.width < 16 { x = 0.5 }  // easy to center again
+        let top = (area.maxY - window.frame.maxY + Self.margin) / area.height
+        UserDefaults.standard.set([x, top], forKey: Self.positionKey)
     }
 
     private func setQuery(_ text: String) {
@@ -93,9 +129,21 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     func close() {
         guard isVisible else { return }
         isVisible = false
+        savePosition()
         window.orderOut(nil)
         preview.clear()
+        home.clear()
         delegate.panelDidClose()
+    }
+
+    func showHome(_ content: [LauncherHome.Row]) {
+        isHome = true
+        rows = []
+        table.reloadData()
+        message.stringValue = ""
+        home.show(content, width: Self.width)
+        layout()
+        selectionChanged()
     }
 
     /// `keepsSelection` is for when the same list changed, rather than a new search.
@@ -103,6 +151,7 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         let oldTitle = keepsSelection ? selected?.title : nil
         let oldRow = keepsSelection ? table.selectedRow : 0
         isUpdating = true
+        isHome = false
         rows = sections.filter { !$0.items.isEmpty }.flatMap { ($0.title.isEmpty ? [] : [.heading($0)]) + $0.items.map(Row.item) }
         table.reloadData()
         message.stringValue = rows.isEmpty ? text : ""
@@ -110,17 +159,17 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         let same = rows.indices.filter { row in oldTitle != nil && item(at: row)?.title == oldTitle }
             .min { abs($0 - oldRow) < abs($1 - oldRow) }
         if let row = same ?? nearestItem(to: oldRow) { select(row) }
-        isUpdating = false
         layout()
+        if table.selectedRow >= 0 { select(table.selectedRow) }  // scrolls, now that the list has its size
+        isUpdating = false
         selectionChanged()
-        window.display()
     }
 
     private func item(at row: Int) -> LauncherItem? {
         if rows.indices.contains(row), case .item(let item) = rows[row] { item } else { nil }
     }
 
-    private var selected: LauncherItem? { item(at: table.selectedRow) }
+    private var selected: LauncherItem? { isHome ? home.selected : item(at: table.selectedRow) }
 
     private func nearestItem(to row: Int) -> Int? {
         rows.indices.filter { item(at: $0) != nil }.min { abs($0 - row) < abs($1 - row) }
@@ -144,20 +193,27 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         chip.frame = NSRect(x: 14, y: (height - 32) / 2, width: chipSize.width, height: 32)
         let start = page == .all ? 58 : chip.frame.maxX + 10
         filter.sizeToFit()
-        filter.frame.origin = NSPoint(x: width - 18 - filter.frame.width, y: (height - filter.frame.height) / 2)
+        clearButton.sizeToFit()
+        clearButton.frame.origin = NSPoint(x: width - 18 - clearButton.frame.width, y: (height - clearButton.frame.height) / 2)
+        let filterEnd = canClear ? clearButton.frame.minX - 8 : width - 18
+        filter.frame.origin = NSPoint(x: filterEnd - filter.frame.width, y: (height - filter.frame.height) / 2)
         topIcon.frame = NSRect(x: width - 50, y: (height - 34) / 2, width: 34, height: 34)
         let end = filter.isHidden ? topIcon.frame.minX : filter.frame.minX
         field.frame = NSRect(x: start, y: 15, width: end - start - 10, height: 30)
 
         let list = rows.indices.reduce(0) { $0 + tableView(table, heightOfRow: $1) } + 16
-        let total = page.hasPreview ? Self.maximumHeight : rows.isEmpty ? 56 : min(list, Self.maximumHeight)
-        results.isHidden = rows.isEmpty && message.stringValue.isEmpty && !page.hasPreview
+        let total = isHome ? home.frame.height : page.hasPreview ? Self.maximumHeight
+            : rows.isEmpty ? 56 : min(list, Self.maximumHeight)
+        results.isHidden = !isHome && rows.isEmpty && message.stringValue.isEmpty && !page.hasPreview
+        home.isHidden = !isHome
+        homeHints.isHidden = !isHome
+        scroll.isHidden = isHome
         results.frame = NSRect(x: margin, y: margin + height + Self.gap, width: width, height: total)
         scroll.frame = NSRect(x: 8, y: 8, width: (page.hasPreview ? Self.listWidth : width) - 16, height: total - 16)
         table.tableColumns[0].width = scroll.contentSize.width
         preview.isHidden = !page.hasPreview
         hints.isHidden = !page.hasPreview
-        preview.frame = NSRect(x: Self.listWidth, y: 8, width: width - Self.listWidth - 8, height: total - 52)
+        preview.frame = NSRect(x: Self.listWidth, y: 10, width: width - Self.listWidth - 8, height: total - 58)
         let hintSize = hints.fittingSize
         hints.frame = NSRect(x: width - 18 - hintSize.width, y: total - 36, width: hintSize.width, height: 22)
         message.frame = NSRect(x: 20, y: total / 2 - 10, width: width - 40, height: 20)
@@ -165,7 +221,12 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
 
     private func selectionChanged() {
         let item = selected
-        if page.hasPreview {
+        if isHome {
+            homeHints.show(item)
+            let size = homeHints.fittingSize
+            homeHints.frame = NSRect(x: Self.width - 22 - size.width, y: (Self.barHeight - 22) / 2, width: size.width, height: 22)
+            field.frame.size.width = homeHints.frame.minX - field.frame.minX - 12
+        } else if page.hasPreview {
             preview.show(item)
             hints.show(item)
             hints.frame.size.width = hints.fittingSize.width
@@ -183,7 +244,7 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         topIcon.image = nil
         completion.stringValue = ""
         guard !query.isEmpty, let item = selected, let action = item.actions.first else { return }
-        if filter.isHidden { LauncherIcon.show(item.icon, in: topIcon) }
+        if filter.isHidden { LauncherIcon.show(item.icon, in: topIcon, size: 34) }
         let isStart = item.title.lowercased().hasPrefix(query.lowercased())
         let rest = isStart ? String(item.title.dropFirst(query.count).prefix(60)) : ""
         completion.stringValue = rest + " — " + (item.completion ?? action.title)
@@ -207,6 +268,7 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     }
 
     private func moveSelection(by change: Int) {
+        if isHome { return home.move(across: 0, down: change) }
         let choices = rows.indices.filter { item(at: $0) != nil }
         guard let index = choices.firstIndex(of: table.selectedRow) else { return }
         select(choices[(index + change + choices.count) % choices.count])
@@ -228,6 +290,10 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         delegate.filterMenu()?.popUp(positioning: nil, at: NSPoint(x: 0, y: filter.bounds.maxY + 4), in: filter)
     }
 
+    @objc private func showClear() {
+        delegate.clearMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: clearButton.bounds.maxY + 4), in: clearButton)
+    }
+
     /// Sees every key before the search field does. Returns true if it was used.
     private func handle(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -235,6 +301,8 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         switch (flags, Int(event.keyCode)) {
         case ([], kVK_Tab): delegate.open(nextPage(1))
         case (.shift, kVK_Tab): delegate.open(nextPage(-1))
+        case ([], kVK_RightArrow) where isHome: home.move(across: 1, down: 0)
+        case ([], kVK_LeftArrow) where isHome: home.move(across: -1, down: 0)
         // With text, the arrows move within it.
         case ([], kVK_RightArrow) where query.isEmpty: delegate.open(nextPage(1))
         case ([], kVK_LeftArrow) where query.isEmpty: delegate.open(nextPage(-1))
@@ -250,6 +318,7 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
             // Return also confirms text in input methods such as Japanese.
             if (field.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
             run(selected?.actions.first)
+        case (.command, kVK_Delete) where canClear && query.isEmpty: showClear()
         case (.command, _) where key == "k": showActions()
         case (.command, _) where key == "p" && filterTitle != nil: showFilter()
         case (.command, _) where Int(key).flatMap(LauncherPage.init) != nil:
@@ -296,7 +365,8 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        item(at: row) == nil ? Self.headingHeight : Self.rowHeight
+        guard let item = item(at: row) else { return Self.headingHeight }
+        return item.isLarge ? 78 : Self.rowHeight
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { item(at: row) != nil }
@@ -337,8 +407,12 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         window.onKey = { [weak self] in self?.handle($0) ?? false }
         window.level = .modalPanel
+        window.isMovableByWindowBackground = true
+        home.onRun = { [weak self] in self?.run($0.actions.first) }
+        home.onSelect = { [weak self] in self?.selectionChanged() }
         window.isOpaque = false
         window.backgroundColor = .clear
+        window.colorSpace = .sRGB  // each color format costs macOS 1.6 MB of tables
         window.hasShadow = false  // the glass draws its own; the window's would be square
         window.isReleasedWhenClosed = false
         window.animationBehavior = .none
@@ -365,6 +439,15 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         filter.action = #selector(showFilter)
         filter.refusesFirstResponder = true
         filter.isHidden = true
+        clearButton.title = "Clear"
+        clearButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        clearButton.imagePosition = .imageLeading
+        clearButton.bezelStyle = .accessoryBarAction
+        clearButton.target = self
+        clearButton.action = #selector(showClear)
+        clearButton.refusesFirstResponder = true
+        clearButton.toolTip = "Clear clipboard history (⌘⌫)"
+        clearButton.isHidden = true
         message.font = .systemFont(ofSize: 14)
         message.textColor = .secondaryLabelColor
         message.alignment = .center
@@ -388,8 +471,8 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.automaticallyAdjustsContentInsets = false
-        for view in [searchIcon, chip, completion, field, topIcon, filter] { barContent.addSubview(view) }
-        for view in [scroll, preview, message, hints] { resultsContent.addSubview(view) }
+        for view in [searchIcon, chip, completion, field, topIcon, filter, clearButton, homeHints] { barContent.addSubview(view) }
+        for view in [scroll, home, preview, message, hints] { resultsContent.addSubview(view) }
         for (glass, inside, radius) in [(bar, barContent, Self.barHeight / 2), (results, resultsContent, 26)] {
             glass.cornerRadius = radius
             // Dark or light enough that text behind doesn't compete.
@@ -402,8 +485,9 @@ final class LauncherPanel: NSObject, NSTextFieldDelegate, NSTableViewDataSource,
     }
 }
 
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
+/// Moves the window, unlike an ordinary image view.
+private final class DragHandle: NSImageView {
+    override var mouseDownCanMoveWindow: Bool { true }
 }
 
 /// Borderless windows normally can't be typed into.
@@ -516,8 +600,8 @@ private final class LauncherCell: NSView {
         text.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for view in [shortcut, hints] as [NSView] { view.setContentHuggingPriority(.required, for: .horizontal) }
         NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: LauncherIcon.size),
-            icon.heightAnchor.constraint(equalToConstant: LauncherIcon.size),
+            icon.widthAnchor.constraint(equalToConstant: 32),
+            icon.heightAnchor.constraint(equalToConstant: 32),
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -528,6 +612,7 @@ private final class LauncherCell: NSView {
 
     func show(_ item: LauncherItem, hasHints: Bool) {
         title.stringValue = item.title
+        title.font = item.isLarge ? .systemFont(ofSize: 28, weight: .semibold) : .systemFont(ofSize: 14, weight: .medium)
         subtitle.stringValue = item.subtitle
         subtitle.isHidden = item.subtitle.isEmpty
         shortcut.stringValue = item.shortcut
@@ -535,135 +620,5 @@ private final class LauncherCell: NSView {
         self.hasHints = hasHints && item.shortcut.isEmpty
         if self.hasHints { hints.show(item) }
         LauncherIcon.show(item.icon, in: icon)
-    }
-}
-
-/// What Return does, and ⌘K when there's more.
-private final class KeyHints: NSStackView {
-    init() {
-        super.init(frame: .zero)
-        spacing = 6
-        setHuggingPriority(.required, for: .horizontal)
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    func show(_ item: LauncherItem?) {
-        arrangedSubviews.forEach { $0.removeFromSuperview() }
-        guard let actions = item?.actions, let first = actions.first else { return }
-        add(first.title, key: "↩")
-        if actions.count > 1 { add("More", key: "⌘K") }
-    }
-
-    private func add(_ name: String, key: String) {
-        let label = NSTextField(labelWithString: name)
-        label.font = .systemFont(ofSize: 11)
-        label.textColor = .secondaryLabelColor
-        if let last = arrangedSubviews.last { setCustomSpacing(14, after: last) }
-        addArrangedSubview(label)
-        addArrangedSubview(KeyCap(key))
-    }
-}
-
-private final class KeyCap: NSView {
-    init(_ key: String) {
-        super.init(frame: .zero)
-        let label = NSTextField(labelWithString: key)
-        label.font = .systemFont(ofSize: 11, weight: .medium)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            widthAnchor.constraint(equalTo: label.widthAnchor, constant: 12),
-            heightAnchor.constraint(equalToConstant: 20),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(0.14).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
-    }
-}
-
-/// Which page is being searched, at the start of the search bar.
-private final class PageChip: NSView {
-    private let icon = NSImageView()
-    private let title = NSTextField(labelWithString: "")
-
-    init() {
-        super.init(frame: .zero)
-        title.font = .systemFont(ofSize: 14, weight: .medium)
-        title.textColor = .white
-        icon.contentTintColor = .white
-        icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-        let row = NSStackView(views: [icon, title])
-        row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
-        NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    func show(_ page: LauncherPage) {
-        title.stringValue = page.title
-        icon.image = NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlAccentColor.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
-    }
-}
-
-@MainActor
-private enum LauncherIcon {
-    static let size: CGFloat = 32
-
-    static func show(_ icon: LauncherItem.Icon, in view: NSImageView) {
-        view.toolTip = nil
-        switch icon {
-        case .file(let path): view.image = file(path)
-        case .symbol(let name): view.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
-        case .color(let color):
-            view.image = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
-                color.setFill()
-                NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
-                return true
-            }
-        case .image(let path):
-            let placeholder = NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
-            view.image = placeholder
-            Task { [weak view] in
-                let small = await Thumbnails.image(at: path, size: Int(size) * 2)
-                // The row may show something else by now.
-                if let small, let view, view.image === placeholder { view.image = small }
-            }
-        }
-    }
-
-    /// Just the size shown. The icons macOS hands out include far larger versions.
-    private static func file(_ path: String) -> NSImage? {
-        let pixels = Int(size) * 2, bounds = NSRect(x: 0, y: 0, width: size, height: size)
-        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
-                                            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                            bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
-        bitmap.size = bounds.size
-        autoreleasepool {
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-            NSWorkspace.shared.icon(forFile: path).draw(in: bounds)
-            NSGraphicsContext.restoreGraphicsState()
-        }
-        let image = NSImage(size: bounds.size)
-        image.addRepresentation(bitmap)
-        return image
     }
 }

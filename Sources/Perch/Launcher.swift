@@ -34,6 +34,7 @@ final class Launcher: LauncherPanelDelegate {
 
     private func toggle(_ page: LauncherPage) {
         if panel.isVisible, self.page == page { return panel.close() }
+        clipboard.check()  // something may have been copied a moment ago
         open(page)
         index.refresh { [weak self] in
             guard let self, self.panel.isVisible, self.page == .all else { return }
@@ -59,14 +60,14 @@ final class Launcher: LauncherPanelDelegate {
         Task {
             guard !panel.isVisible else { return }
             autoreleasepool { panel = LauncherPanel(delegate: self) }
-            try? await Task.sleep(for: .seconds(1))
-            if !panel.isVisible { malloc_zone_pressure_relief(nil, 0) }
+            Memory.giveBackSoon()
         }
     }
 
     func search(_ query: String) {
         fileSearch?.cancel()
         panel.filterTitle = page == .clipboard ? kind?.rawValue ?? "All Types" : nil
+        panel.canClear = page == .clipboard && !clipboard.history.clips.isEmpty
         let query = page == .clipboard ? query : query.trimmingCharacters(in: .whitespaces)
         switch page {
         case .all: showAll(query)
@@ -102,21 +103,41 @@ final class Launcher: LauncherPanelDelegate {
         return menu
     }
 
+    /// The second click is the confirmation, since this can't be undone.
+    func clearMenu() -> NSMenu {
+        let clips = clipboard.history.clips, pinned = clips.count { $0.isPinned }
+        func clear(_ title: String, keepingPinned: Bool) -> NSMenuItem {
+            let item = ActionItem(title) { [weak self] in
+                guard let self else { return }
+                clipboard.clear(keepingPinned: keepingPinned)
+                search(panel.query)
+            }
+            item.image = NSImage(systemSymbolName: keepingPinned ? "pin" : "trash", accessibilityDescription: nil)
+            return item
+        }
+        let menu = NSMenu()
+        if pinned > 0, pinned < clips.count {
+            menu.addItem(clear("Clear \(clips.count - pinned), Keep Pinned", keepingPinned: true))
+        }
+        menu.addItem(clear(clips.count == 1 ? "Clear 1 Item" : "Clear All \(clips.count) Items", keepingPinned: false))
+        return menu
+    }
+
     // MARK: All
 
     private func showAll(_ query: String) {
         if query.isEmpty {
             let pages = LauncherPage.allCases.dropFirst().map { page in
-                var item = LauncherItem(title: page.title, subtitle: "", icon: .symbol(page.symbol), action: "Open", closes: false) {
-                    [weak self] in self?.open(page)
-                }
-                item.shortcut = (page.letter.map { "\($0) + space     " } ?? "") + page.shortcut
+                var item = LauncherItem(title: page.title, subtitle: "", icon: .badge(page.symbol, page.color), action: "Open",
+                                        closes: false) { [weak self] in self?.open(page) }
+                item.shortcut = page.shortcut
                 return item
             }
-            return panel.show([
-                LauncherSection(items: pages),
-                LauncherSection(title: "Recently Copied", items: recentClips(limit: 3)),
-            ], whenEmpty: "")
+            return panel.showHome([
+                .init(title: "Apps", style: .app, items: homeApps(limit: 8).map(item)),
+                .init(title: "Recently Copied", style: .clip, items: recentClips(limit: 4)),
+                .init(title: "Search In", style: .page, items: pages),
+            ])
         }
 
         // An answer, address or "yt lofi" is exactly what was asked for, so it leads.
@@ -133,7 +154,7 @@ final class Launcher: LauncherPanelDelegate {
             Match.score(query, in: command.title).map { (score: $0 * 10, item: command) }
         }
         .sorted { $0.score > $1.score }.prefix(4)
-        var local = [LauncherSection(title: "Applications", items: foundApps.map { item($0.app) })]
+        var local = [LauncherSection(title: "Apps", items: foundApps.map { item($0.app) })]
         let commandSection = LauncherSection(title: "Commands", items: foundCommands.map(\.item))
         local.insert(commandSection, at: (foundCommands.first?.score ?? 0) > (foundApps.first?.score ?? 0) ? 0 : 1)
 
@@ -155,6 +176,18 @@ final class Launcher: LauncherPanelDelegate {
         }
     }
 
+    /// Often opened from here, then whatever is running, then a few everyone has. Not the app already in use.
+    private func homeApps(limit: Int) -> [AppIndex.App] {
+        let favorites = index.apps.filter { index.opens(of: $0) > 0 }.sorted { index.opens(of: $0) > index.opens(of: $1) }
+        let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.compactMap { $0.bundleURL?.path }
+        let others = running.compactMap { path in index.apps.first { $0.path == path } }
+        let common = ["Safari", "Notes", "Calendar", "Photos", "Music", "App Store"].compactMap { name in
+            index.apps.first { $0.name == name }
+        }
+        var seen = Set([NSWorkspace.shared.frontmostApplication?.bundleURL?.path].compactMap { $0 })
+        return Array((favorites + others + common).filter { seen.insert($0.path).inserted }.prefix(limit))
+    }
+
     private func rankedApps(_ query: String) -> [(score: Int, app: AppIndex.App)] {
         index.apps.compactMap { app in
             // Often-used apps win ties with others.
@@ -173,7 +206,7 @@ final class Launcher: LauncherPanelDelegate {
             .sorted { index.opens(of: $0) > index.opens(of: $1) }.prefix(5)
         panel.show([
             LauncherSection(title: "Often Opened", items: favorites.map(item)),
-            LauncherSection(title: "All Applications", items: index.apps.map(item)),
+            LauncherSection(title: "All Apps", items: index.apps.map(item)),
         ], whenEmpty: "")
     }
 
@@ -220,7 +253,7 @@ final class Launcher: LauncherPanelDelegate {
         let items: [LauncherItem]
         if query.isEmpty {
             items = SearchSite.all.map { site in
-                var item = LauncherItem(title: site.name, subtitle: "", icon: .symbol(Self.symbol(site)), action: "Open") {
+                var item = LauncherItem(title: site.name, subtitle: "", icon: Self.icon(site), action: "Open") {
                     if let url = site.home { NSWorkspace.shared.open(url) }
                 }
                 item.shortcut = "\(site.keyword) + space"
@@ -236,19 +269,19 @@ final class Launcher: LauncherPanelDelegate {
 
     private func addressItem(_ query: String) -> LauncherItem? {
         WebAddress.url(from: query).map { url in
-            LauncherItem(title: "Open \(query)", subtitle: "", icon: .symbol("globe"), action: "Open") {
+            LauncherItem(title: "Open \(query)", subtitle: "", icon: .badge("globe", .systemIndigo), action: "Open") {
                 NSWorkspace.shared.open(url)
             }
         }
     }
 
-    private static func symbol(_ site: SearchSite) -> String {
+    private static func icon(_ site: SearchSite) -> LauncherItem.Icon {
         switch site.keyword {
-        case "yt": "play.rectangle"
-        case "gh": "chevron.left.forwardslash.chevron.right"
-        case "w": "book"
-        case "maps": "map"
-        default: "magnifyingglass"
+        case "yt": .badge("play.fill", .systemRed)
+        case "gh": .badge("chevron.left.forwardslash.chevron.right", .darkGray)
+        case "w": .badge("book.fill", .systemGray)
+        case "maps": .badge("map.fill", .systemGreen)
+        default: .badge("magnifyingglass", .systemBlue)
         }
     }
 
@@ -281,16 +314,17 @@ final class Launcher: LauncherPanelDelegate {
     }
 
     private func answer(_ title: String, copying text: String, subtitle: String) -> LauncherItem {
-        var item = LauncherItem(title: title, subtitle: subtitle, icon: .symbol("equal.circle"), action: "Copy Result") {
+        var item = LauncherItem(title: title, subtitle: subtitle, icon: .badge("equal", .systemGreen), action: "Copy Result") {
             [clipboard] in clipboard.copy(text)
         }
         item.completion = title
+        item.isLarge = true
         return item
     }
 
     private func webItem(_ site: SearchSite, _ query: String) -> LauncherItem? {
         guard let url = site.url(for: query) else { return nil }
-        var item = LauncherItem(title: "Search \(site.name) for “\(query)”", subtitle: "", icon: .symbol(Self.symbol(site)),
+        var item = LauncherItem(title: "Search \(site.name) for “\(query)”", subtitle: "", icon: Self.icon(site),
                                 action: "Search") { NSWorkspace.shared.open(url) }
         item.completion = "Search \(site.name)"
         return item
@@ -312,11 +346,12 @@ final class Launcher: LauncherPanelDelegate {
             LauncherAction(title: "Open") { NSWorkspace.shared.open(URL(filePath: path)) },
             Self.showInFinder([path], key: "\r"),
             LauncherAction(title: "Copy Path", key: "c", modifiers: [.control, .command]) { [clipboard] in clipboard.copy(path) },
-        ], preview: .file(path), details: details(file: path))
+        ], preview: .file(path), details: details(file: path),
+                            origin: (.file(path), (path as NSString).lastPathComponent, folder))
     }
 
     private func details(file path: String) -> [(name: String, value: String)] {
-        var details = [(name: "Location", value: (path as NSString).abbreviatingWithTildeInPath)]
+        var details: [(name: String, value: String)] = []
         guard page == .files, let info = try? FileManager.default.attributesOfItem(atPath: path) else { return details }
         if info[.type] as? FileAttributeType == .typeRegular, let size = info[.size] as? Int64 {
             details.append(("Size", size.formatted(.byteCount(style: .file))))
@@ -355,7 +390,7 @@ final class Launcher: LauncherPanelDelegate {
     private func item(clip: Clip) -> LauncherItem {
         let age = clip.date.timeIntervalSinceNow > -60 ? "Just now" : Self.ages.localizedString(for: clip.date, relativeTo: Date())
         return LauncherItem(title: clip.title, subtitle: [age, clip.app].compactMap { $0 }.joined(separator: " · "), icon: icon(clip), actions: actions(clip),
-                            preview: preview(clip), details: details(clip))
+                            preview: preview(clip), details: details(clip), origin: origin(clip))
     }
 
     private func actions(_ clip: Clip) -> [LauncherAction] {
@@ -419,20 +454,39 @@ final class Launcher: LauncherPanelDelegate {
         case .files(let paths): .file(paths[0])
         case .text(let text):
             switch clip.kind {
-            case .color: color(text).map { .color($0) } ?? .symbol("paintpalette")
-            case .link: .symbol("link")
-            case .email: .symbol("envelope")
-            default: .symbol("text.alignleft")
+            case .color: color(text).map { .color($0) } ?? .badge("paintpalette.fill", .systemPink)
+            case .link: .badge("link", .systemBlue)
+            case .email: .badge("envelope.fill", .systemPink)
+            default: .badge("text.alignleft", .systemGray)
             }
         }
     }
 
     private func preview(_ clip: Clip) -> LauncherItem.Preview {
         switch clip.content {
-        case .image(let file, _, _): .image(clipboard.imagePath(file))
-        case .files(let paths): .file(paths[0])
-        case .text(let text): color(text).map { .color($0) } ?? .text(text)
+        case .image(let file, _, _): return .image(clipboard.imagePath(file))
+        case .files(let paths): return .file(paths[0])
+        case .text(let text):
+            if let color = color(text) { return .color(color) }
+            if clip.kind == .link, let url = WebAddress.url(from: text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return .link(url)
+            }
+            return .text(text)
         }
+    }
+
+    private func origin(_ clip: Clip) -> (icon: LauncherItem.Icon, title: String, subtitle: String) {
+        let date = DateFormatter()
+        date.dateStyle = .medium
+        date.timeStyle = .short
+        date.doesRelativeDateFormatting = true
+        let when = date.string(from: clip.date)
+        if case .files(let paths) = clip.content {
+            let folder = ((paths[0] as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
+            return (.file(paths[0]), clip.title, folder)
+        }
+        let app = clip.app.flatMap { name in index.apps.first { $0.name == name } }
+        return (app.map { .file($0.path) } ?? icon(clip), clip.app.map { "Copied from \($0)" } ?? "Copied", when)
     }
 
     private func color(_ text: String) -> NSColor? {
@@ -444,11 +498,21 @@ final class Launcher: LauncherPanelDelegate {
         var details: [(name: String, value: String)] = []
         switch clip.content {
         case .text(let text):
-            if clip.kind == .color { details.append(("Color", text)) }
-            details.append(("Characters", text.count.formatted()))
-        case .image(_, let width, let height): details.append(("Size", "\(width) × \(height)"))
+            if let color = ColorCode(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                let parts = [color.red, color.green, color.blue].map { Int(($0 * 255).rounded()) }
+                details = [("Hex", String(format: "#%02X%02X%02X", parts[0], parts[1], parts[2])),
+                           ("RGB", parts.map(String.init).joined(separator: ", "))]
+            } else if clip.kind == .text {
+                let words = text.split(whereSeparator: \.isWhitespace).count, lines = text.split(whereSeparator: \.isNewline).count
+                details = [("Words", words.formatted()), ("Characters", text.count.formatted())]
+                if lines > 1 { details.append(("Lines", lines.formatted())) }
+            }
+        case .image(let file, let width, let height):
+            details.append(("Dimensions", "\(width) × \(height)"))
+            if let size = try? FileManager.default.attributesOfItem(atPath: clipboard.imagePath(file))[.size] as? Int64 {
+                details.append(("Size", size.formatted(.byteCount(style: .file))))
+            }
         case .files(let paths):
-            details.append(("Location", (paths[0] as NSString).abbreviatingWithTildeInPath))
             if !FileManager.default.fileExists(atPath: paths[0]) {
                 details.append(("Status", "Moved or deleted"))
             } else if paths.count > 1 {
@@ -456,9 +520,8 @@ final class Launcher: LauncherPanelDelegate {
             } else if let size = try? FileManager.default.attributesOfItem(atPath: paths[0])[.size] as? Int64 {
                 details.append(("Size", size.formatted(.byteCount(style: .file))))
             }
+            details.append(("Copied", clip.date.formatted(date: .abbreviated, time: .shortened)))
         }
-        if let app = clip.app { details.append(("Copied from", app)) }
-        details.append(("Copied", clip.date.formatted(date: .abbreviated, time: .shortened)))
         return details
     }
 

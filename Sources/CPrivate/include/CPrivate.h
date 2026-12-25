@@ -4,6 +4,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
+#ifdef __OBJC__
+#include "Media.h"
+#endif
 
 CF_ASSUME_NONNULL_BEGIN
 

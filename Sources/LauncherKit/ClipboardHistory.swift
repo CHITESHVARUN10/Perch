@@ -48,6 +48,8 @@ public struct Clip: Codable, Equatable, Identifiable, Sendable {
         try values.encode(isPinned, forKey: .isPinned)
     }
 
+    var textLength: Int { if case .text(let text) = content { text.utf8.count } else { 0 } }
+
     public var kind: ClipKind {
         switch content {
         case .image: return .image
@@ -89,6 +91,8 @@ public struct Clip: Codable, Equatable, Identifiable, Sendable {
 public struct ClipboardHistory: Codable, Sendable {
     public static let maximumCount = 500
     public static let maximumTextLength = 100_000
+    /// All text together, since it stays in memory.
+    public static let maximumTotalText = 4_000_000
 
     public private(set) var clips: [Clip] = []
 
@@ -107,7 +111,11 @@ public struct ClipboardHistory: Codable, Sendable {
         clip.isPinned = clips.contains { $0.content == clip.content && $0.isPinned }
         clips.removeAll { $0.content == clip.content }
         clips.insert(clip, at: 0)
-        while clips.count > Self.maximumCount, let last = clips.lastIndex(where: { !$0.isPinned }) { clips.remove(at: last) }
+        var total = clips.reduce(0) { $0 + $1.textLength }
+        while clips.count > Self.maximumCount || total > Self.maximumTotalText,
+              let last = clips.lastIndex(where: { !$0.isPinned }), last > 0 {
+            total -= clips.remove(at: last).textLength
+        }
         return true
     }
 
@@ -126,8 +134,7 @@ public struct ClipboardHistory: Codable, Sendable {
 
     public mutating func remove(_ id: UUID) { clips.removeAll { $0.id == id } }
 
-    /// Pinned clips stay.
-    public mutating func clear() { clips.removeAll { !$0.isPinned } }
+    public mutating func clear(keepingPinned: Bool = true) { clips.removeAll { !(keepingPinned && $0.isPinned) } }
 
     /// Pinned clips first, then newest first.
     public func search(_ query: String, kind: ClipKind? = nil) -> [Clip] {

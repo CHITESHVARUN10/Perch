@@ -7,7 +7,7 @@ enum LauncherPage: Int, CaseIterable {
     var title: String {
         switch self {
         case .all: "Everything"
-        case .apps: "Applications"
+        case .apps: "Apps"
         case .files: "Files"
         case .web: "Web"
         case .clipboard: "Clipboard"
@@ -24,10 +24,20 @@ enum LauncherPage: Int, CaseIterable {
         }
     }
 
+    var color: NSColor {
+        switch self {
+        case .all: .controlAccentColor
+        case .apps: .systemBlue
+        case .files: .systemTeal
+        case .web: .systemIndigo
+        case .clipboard: .systemOrange
+        }
+    }
+
     var placeholder: String {
         switch self {
         case .all: "Search or Calculate"
-        case .apps: "Search Applications"
+        case .apps: "Search Apps"
         case .files: "Search Files"
         case .web: "Search the Web or Type an Address"
         case .clipboard: "Search Things You Copied"
@@ -66,8 +76,8 @@ struct LauncherAction {
 
 /// One row in the launcher. The first action is what Return does.
 struct LauncherItem {
-    enum Icon { case file(String), image(String), symbol(String), color(NSColor) }
-    enum Preview { case text(String), image(String), file(String), color(NSColor) }
+    enum Icon { case file(String), image(String), symbol(String), badge(String, NSColor), color(NSColor) }
+    enum Preview { case text(String), link(URL), image(String), file(String), color(NSColor) }
 
     let title: String
     /// A second line, or empty.
@@ -76,6 +86,10 @@ struct LauncherItem {
     let actions: [LauncherAction]
     var preview: Preview?
     var details: [(name: String, value: String)] = []
+    /// Where it came from, shown above the preview.
+    var origin: (icon: Icon, title: String, subtitle: String)?
+    /// For answers, which should be readable at a glance.
+    var isLarge = false
     /// Shown at the end of the row.
     var shortcut = ""
     /// Shown after what was typed, instead of the first action's name.

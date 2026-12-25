@@ -25,9 +25,11 @@ extension AppDelegate {
 
     private func cards() -> [NSView] {
         updatePanelVolume = {}
+        let displays = Display.online()
+        levels.forgetAll(except: displays)
         var cards: [NSView] = []
         if !AXIsProcessTrusted() { cards.append(permissionCard()) }
-        cards += Display.online().map(displayCard)
+        cards += displays.map(displayCard)
         if let output = AudioOutput.current { cards.append(soundCard(output)) }
         return cards + [toolsCard(), footer()]
     }
@@ -46,9 +48,15 @@ extension AppDelegate {
     // MARK: Display
 
     private func displayCard(_ display: Display) -> NSView {
+        let color = NSStackView(views: [
+            warmth(on: display), level(.sharpness, title: "Sharpness", symbol: "triangle", on: display),
+        ])
+        color.distribution = .fillEqually
+        color.spacing = 12
         var rows: [NSView] = [
             level(.brightness, title: "Brightness", symbol: "sun.max.fill", on: display),
             level(.contrast, title: "Contrast", symbol: "circle.lefthalf.filled", on: display),
+            color, pictureMode(on: display),
         ]
         guard let current = display.currentMode else { return Card([CardHeader(name(of: display))] + rows) }
         let modes = display.modes
@@ -77,7 +85,9 @@ extension AppDelegate {
 
     private func level(_ setting: MonitorControl.Setting, title: String, symbol: String, on display: Display) -> NSView {
         let known = levels.level(setting, of: display)
-        let row = SliderRow(title: title, symbol: symbol, value: known?.fraction ?? 0, format: Self.percent) {
+        // Sharpness often has only a few steps.
+        let stops = known.map { $0.maximum <= 20 ? $0.maximum + 1 : 0 } ?? 0
+        let row = SliderRow(title: title, symbol: symbol, value: known?.fraction ?? 0, stops: stops, format: Self.percent) {
             [levels] fraction, _ in levels.set(setting, of: display, to: fraction)
         }
         row.isHidden = known == nil  // shown once the monitor answers
@@ -89,6 +99,62 @@ extension AppDelegate {
             panel.fit()
         }
         return row
+    }
+
+    private func warmth(on display: Display) -> NSView {
+        let known = levels.warmth(of: display)
+        let row = SliderRow(title: "Color", symbol: "thermometer.medium", range: -1...1, value: known ?? 0, isWarmth: true, format: {
+            let percent = Self.percent(abs($0))
+            return percent == "0%" ? "Neutral" : ($0 > 0 ? "Warm " : "Cool ") + percent
+        }) { [levels] value, _ in levels.setWarmth(of: display, to: value) }
+        row.isHidden = known == nil
+        Task {
+            let value = await levels.refreshWarmth(of: display)
+            if let value { row.show(value) }
+            guard row.isHidden != (value == nil) else { return }
+            row.isHidden = value == nil
+            panel.fit()
+        }
+        return row
+    }
+
+    private func pictureMode(on display: Display) -> NSView {
+        func current() -> String {
+            let value = levels.level(.pictureMode, of: display)?.value
+            return levels.pictureModes(of: display).first { $0.value == value }?.name ?? "Choose"
+        }
+        let tile = Tile("Picture Mode", detail: current(), symbol: "photo", opensMenu: true) { [weak self] view in
+            guard let self else { return }
+            let menu = NSMenu()
+            for mode in levels.pictureModes(of: display) {
+                let item = ActionItem(mode.name) { [weak self] in
+                    guard let self else { return }
+                    levels.set(.pictureMode, of: display, toValue: mode.value)
+                    (view as? Tile)?.show(mode.name)
+                    // Each mode has its own brightness, color and sharpness, which take a moment to change.
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        self.rebuildPanel()
+                    }
+                }
+                item.state = mode.value == levels.level(.pictureMode, of: display)?.value ? .on : .off
+                menu.addItem(item)
+            }
+            menu.dropDown(from: view)
+        }
+        func isMissing() -> Bool {
+            levels.pictureModes(of: display).isEmpty || levels.level(.pictureMode, of: display) == nil
+        }
+        tile.isHidden = isMissing()
+        Task {
+            _ = await levels.choices(of: display)
+            await levels.refresh(.pictureMode, of: display)
+            tile.show(current())
+            guard tile.isHidden != isMissing() else { return }
+            tile.isHidden = isMissing()
+            panel.fit()
+        }
+        return tile
     }
 
     private func resolutionSlider(_ display: Display, current: DisplayMode, stops: [DisplayMode]) -> NSView? {
@@ -123,33 +189,32 @@ extension AppDelegate {
     /// A Multi-Output Device gets one slider for everything and one per speaker.
     private func soundCard(_ output: AudioOutput) -> NSView {
         let speakers = mixer.speakers(of: output)
-        var rows: [SliderRow] = []
-        var master: SliderRow?
-        let update = { [mixer] in
-            for (row, speaker) in zip(rows, speakers) { row.show(mixer.volume(of: speaker) ?? 0) }
-        }
-        if speakers.count > 1 {
-            master = SliderRow(title: "All Speakers", symbol: "hifispeaker.2.fill", value: mixer.master(of: speakers),
-                               format: Self.percent) { [mixer] value, _ in
-                mixer.setMaster(of: speakers, to: value)
+        // The slider being dragged ignores this, so moving one can simply update them all.
+        let update: () -> Void = { [weak self] in self?.updatePanelVolume() }
+        var rows = speakers.map { speaker in
+            SliderRow(title: speaker.name, symbol: "speaker.wave.2.fill", value: mixer.volume(of: speaker) ?? 0,
+                      format: Self.percent) { [mixer] value, _ in
+                mixer.setVolume(of: speaker, to: value)
                 update()
             }
         }
-        for speaker in speakers {
-            rows.append(SliderRow(title: speaker.name, symbol: "speaker.wave.2.fill", value: mixer.volume(of: speaker) ?? 0,
-                                  format: Self.percent) { [mixer] value, _ in
-                mixer.setVolume(of: speaker, to: value)
-                master?.show(mixer.master(of: speakers))
-            })
+        var show = zip(rows, speakers).map { row, speaker in
+            { [mixer, weak row] in row?.show(mixer.volume(of: speaker) ?? 0) ?? () }
         }
-        updatePanelVolume = { [mixer] in
-            update()
-            master?.show(mixer.master(of: speakers))
+        if speakers.count > 1 {
+            let master = SliderRow(title: "All Speakers", symbol: "hifispeaker.2.fill", value: mixer.master(of: speakers),
+                                   format: Self.percent) { [mixer] value, _ in
+                mixer.setMaster(of: speakers, to: value)
+                update()
+            }
+            rows.insert(master, at: 0)
+            show.append { [mixer, weak master] in master?.show(mixer.master(of: speakers)) ?? () }
         }
+        // Holds the sliders weakly: they already hold this, and would otherwise never be freed.
+        updatePanelVolume = { [show] in show.forEach { $0() } }
         Task {
             await mixer.refresh(speakers)
             update()
-            master?.show(mixer.master(of: speakers))
         }
 
         let choose = TextButton(output.name, opensMenu: true) { [weak self] view in
@@ -168,7 +233,7 @@ extension AppDelegate {
             }
             menu.dropDown(from: view)
         }
-        return Card([CardHeader("Sound", button: choose)] + (master.map { [$0] } ?? []) + rows)
+        return Card([CardHeader("Sound", button: choose)] + rows)
     }
 
     // MARK: Tools

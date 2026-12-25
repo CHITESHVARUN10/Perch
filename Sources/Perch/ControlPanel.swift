@@ -10,6 +10,7 @@ final class ControlPanel: NSObject, NSWindowDelegate {
     private var stack: NSStackView?
     private weak var button: NSStatusBarButton?
     private var lastClose = Date.distantPast
+    var onClose: () -> Void = {}
 
     var isOpen: Bool { window != nil }
     /// A click on the icon closes the panel by itself, and shouldn't open it again.
@@ -38,6 +39,7 @@ final class ControlPanel: NSObject, NSWindowDelegate {
         window.level = .popUpMenu
         window.isOpaque = false
         window.backgroundColor = .clear
+        window.colorSpace = .sRGB  // each color format costs macOS 1.6 MB of tables
         window.hasShadow = false  // the glass draws its own; the window's would be square
         window.isReleasedWhenClosed = false
         window.animationBehavior = .none
@@ -83,6 +85,7 @@ final class ControlPanel: NSObject, NSWindowDelegate {
         button?.highlight(false)
         window.delegate = nil
         window.orderOut(nil)
+        onClose()
     }
 
     func windowDidResignKey(_ notification: Notification) { close() }
@@ -165,6 +168,8 @@ final class TextButton: NSButton {
 /// A button with an icon, a title and a detail line. The icon lights up while it's on.
 final class Tile: NSView {
     private let handler: @MainActor (NSView) -> Void
+    private let title: String
+    private let detailLabel = NSTextField(labelWithString: "")
     private let isOn: Bool
     private var isHovered = false { didSet { needsDisplay = true } }
     private var isPressed = false { didSet { needsDisplay = true } }
@@ -173,11 +178,12 @@ final class Tile: NSView {
          handler: @escaping @MainActor (NSView) -> Void) {
         self.handler = handler
         self.isOn = isOn
+        self.title = title
         super.init(frame: .zero)
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
         icon.contentTintColor = isOn ? .white : .labelColor
-        let titleLabel = NSTextField(labelWithString: title), detailLabel = NSTextField(labelWithString: detail)
+        let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         detailLabel.font = .systemFont(ofSize: 11)
         detailLabel.textColor = .secondaryLabelColor
@@ -205,6 +211,11 @@ final class Tile: NSView {
             chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        show(detail)
+    }
+
+    func show(_ detail: String) {
+        detailLabel.stringValue = detail
         setAccessibilityLabel("\(title), \(detail)")
     }
 

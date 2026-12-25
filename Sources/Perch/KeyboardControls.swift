@@ -24,8 +24,11 @@ final class KeyboardControls {
         repeater?.invalidate()
         guard isPressed else { return }
         _ = onPress(key)
-        // Shortcuts don't repeat while held, so do it here.
-        let timer = Timer(fire: Date(timeIntervalSinceNow: 0.4), interval: 0.08, repeats: true) { [weak self] _ in
+        // Shortcuts don't repeat while held, so do it here. The limit covers the whole range,
+        // and stops it if macOS never reports the release.
+        let end = Date(timeIntervalSinceNow: 3)
+        let timer = Timer(fire: Date(timeIntervalSinceNow: 0.4), interval: 0.08, repeats: true) { [weak self] timer in
+            if end < Date() { timer.invalidate() }
             MainActor.assumeIsolated { _ = self?.onPress(key) }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -56,7 +59,13 @@ final class KeyboardControls {
 
     /// Only watches media keys. Typing is never seen.
     func startMediaKeys() {
-        guard tap == nil, AXIsProcessTrusted() else { return }
+        let isAllowed = AXIsProcessTrusted()
+        // Permission was taken away, which leaves a dead tap behind.
+        if let old = tap, !isAllowed || !CFMachPortIsValid(old) {
+            CFMachPortInvalidate(old)
+            tap = nil
+        }
+        guard tap == nil, isAllowed else { return }
         let systemDefined: CGEventMask = 1 << 14
         let me = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(

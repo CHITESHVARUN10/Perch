@@ -9,6 +9,7 @@ final class DragSnapper {
         let pid: pid_t
         let start: CGRect
         var window: WindowElement?
+        var firstMove: TimeInterval?
         var lastCheck: TimeInterval = 0
         var target: (action: SnapAction, screen: ScreenArea)?
     }
@@ -17,6 +18,8 @@ final class DragSnapper {
     /// Runs after an ordinary click, which may have switched windows.
     private let onClick: () -> Void
     private var monitor: Any?
+    /// Only while a window may be moving, since dragging sends a hundred events a second.
+    private var dragMonitor: Any?
     private var drag: Drag?
     private var preview: NSPanel?
 
@@ -30,10 +33,9 @@ final class DragSnapper {
         set {
             if newValue, monitor == nil {
                 monitor = NSEvent.addGlobalMonitorForEvents(
-                    matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
-                ) { [weak self] event in
-                    let type = event.type, time = event.timestamp
-                    MainActor.assumeIsolated { self?.handle(type, at: time) }
+                    matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+                    let isDown = event.type == .leftMouseDown
+                    MainActor.assumeIsolated { isDown ? self?.begin() : self?.drop() }
                 }
             } else if !newValue, let monitor {
                 NSEvent.removeMonitor(monitor)
@@ -43,37 +45,39 @@ final class DragSnapper {
         }
     }
 
-    private func handle(_ type: NSEvent.EventType, at time: TimeInterval) {
-        switch type {
-        case .leftMouseDown: begin()
-        case .leftMouseDragged: moved(at: time)
-        default:
-            if drag?.window != nil { updateTarget() }
-            if let drag, let window = drag.window, let target = drag.target, let frame = window.frame {
-                snapper.place(window, frame, target.action, on: target.screen)
-            }
-            end()
-            onClick()
+    private func drop() {
+        if drag?.window != nil { updateTarget() }
+        if let drag, let window = drag.window, let target = drag.target, let frame = window.frame {
+            snapper.place(window, frame, target.action, on: target.screen)
         }
+        end()
+        onClick()
     }
 
     private func begin() {
         end()
         let id = CGWindowID(NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0))
-        guard id != 0, let info = Self.info(id), info.layer == 0, info.pid != getpid() else { return }
+        guard AXIsProcessTrusted(), id != 0, let info = Self.info(id), info.layer == 0, info.pid != getpid() else { return }
         drag = Drag(id: id, pid: info.pid, start: info.frame)
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] event in
+            let time = event.timestamp
+            MainActor.assumeIsolated { self?.moved(at: time) }
+        }
     }
 
     private func moved(at time: TimeInterval) {
         guard var current = drag else { return }
         if current.window == nil {
-            // Most drags select text or move content. Check now and then whether the window itself moves.
+            // Most drags select text or move content. Check now and then whether the window itself moves,
+            // and stop looking if it hasn't after a while.
             guard time - current.lastCheck > 0.05 else { return }
+            if time - (current.firstMove ?? time) > 2 { return end() }
+            current.firstMove = current.firstMove ?? time
             current.lastCheck = time
             drag = current
             guard let frame = Self.info(current.id)?.frame else { return end() }
             if frame.size != current.start.size { return end() }  // resizing, not moving
-            guard frame.origin != current.start.origin, AXIsProcessTrusted(),
+            guard frame.origin != current.start.origin,
                   let window = WindowElement.find(current.id, pid: current.pid), !window.isFullScreen else { return }
             current.window = window
             drag = current
@@ -111,6 +115,9 @@ final class DragSnapper {
     private func end() {
         drag = nil
         preview?.orderOut(nil)
+        preview = nil
+        dragMonitor.map(NSEvent.removeMonitor)
+        dragMonitor = nil
     }
 
     private func pointerLocation() -> CGPoint {
@@ -130,6 +137,7 @@ final class DragSnapper {
         panel.level = .floating
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.colorSpace = .sRGB  // each color format costs macOS 1.6 MB of tables
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.animationBehavior = .none

@@ -8,7 +8,13 @@ public final class MonitorControl: @unchecked Sendable {
     public enum Setting: UInt8, Sendable {
         case brightness = 0x10
         case contrast = 0x12
+        case colorPreset = 0x14
+        case red = 0x16
+        case green = 0x18
+        case blue = 0x1A
         case volume = 0x62
+        case sharpness = 0x87
+        case pictureMode = 0xDC
     }
 
     public struct Level: Equatable, Sendable {
@@ -53,6 +59,13 @@ public final class MonitorControl: @unchecked Sendable {
         }
     }
 
+    /// Which values the monitor says it accepts for settings that are lists, such as picture modes.
+    public func readChoices() async -> MonitorChoices? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.readDescription().map(MonitorChoices.init)) }
+        }
+    }
+
     /// Returns at once. While a slider moves, only the newest value is sent.
     public func write(_ setting: Setting, value: Int) {
         lock.withLock { pending[setting] = value }
@@ -60,16 +73,36 @@ public final class MonitorControl: @unchecked Sendable {
             guard let value = self.lock.withLock({ self.pending.removeValue(forKey: setting) }) else { return }
             let packet = Self.writePacket(setting, value: value)
             if !self.send(packet) { self.send(packet) }
+            // These change several settings at once, and the monitor ignores messages meanwhile.
+            if setting == .colorPreset || setting == .pictureMode { usleep(300_000) }
         }
     }
 
     private func readNow(_ setting: Setting) -> Level? {
+        ask(Self.readPacket(setting), replyLength: 11) { Self.parse($0, for: setting) }
+    }
+
+    /// The monitor's description of itself, which arrives in pieces of up to 32 characters.
+    private func readDescription() -> String? {
+        var text: [UInt8] = []
+        while text.count < 4096 {
+            let start = text.count
+            guard let piece = ask(Self.descriptionPacket(from: start), replyLength: 38, parse: {
+                Self.parseDescription($0, from: start)
+            }) else { return nil }
+            if piece.isEmpty { break }
+            text += piece
+        }
+        return String(decoding: text, as: UTF8.self)
+    }
+
+    private func ask<Answer>(_ packet: [UInt8], replyLength: Int, parse: ([UInt8]) -> Answer?) -> Answer? {
         // Monitors often miss a request, so retrying is normal.
         for _ in 0..<4 {
-            guard send(Self.readPacket(setting)), let service else { continue }
-            var reply = [UInt8](repeating: 0, count: 11)
+            guard send(packet), let service else { continue }
+            var reply = [UInt8](repeating: 0, count: replyLength)
             let result = IOAVServiceReadI2C(service, Self.chip, Self.hostAddress, &reply, UInt32(reply.count))
-            if result == kIOReturnSuccess, let level = Self.parse(reply, for: setting) { return level }
+            if result == kIOReturnSuccess, let answer = parse(reply) { return answer }
         }
         return nil
     }
@@ -112,6 +145,18 @@ public final class MonitorControl: @unchecked Sendable {
     static func writePacket(_ setting: Setting, value: Int) -> [UInt8] {
         let value = UInt16(clamping: value)
         return withChecksum([0x84, 0x03, setting.rawValue, UInt8(value >> 8), UInt8(value & 0xFF)])
+    }
+
+    static func descriptionPacket(from start: Int) -> [UInt8] {
+        withChecksum([0x83, 0xF3, UInt8(start >> 8 & 0xFF), UInt8(start & 0xFF)])
+    }
+
+    static func parseDescription(_ reply: [UInt8], from start: Int) -> [UInt8]? {
+        // The length counts the reply's type and position too.
+        guard reply.count > 5, case let length = Int(reply[1] & 0x7F), length >= 3, reply.count > length + 2,
+              reply[2] == 0xE3, Int(reply[3]) << 8 | Int(reply[4]) == start,
+              reply[0..<length + 2].reduce(0x50, ^) == reply[length + 2] else { return nil }
+        return Array(reply[5..<length + 2])
     }
 
     private static func withChecksum(_ bytes: [UInt8]) -> [UInt8] {
